@@ -35,7 +35,8 @@ from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
 DEFAULT_HOST = "my.secure.software"
-TOKEN_ENV = "RLPORTAL_ACCESS_TOKEN"
+# Name of the env var holding the token, not a secret (Bandit B105 false positive).
+TOKEN_ENV = "RLPORTAL_ACCESS_TOKEN"  # nosec B105
 HOST_ENV = "RLPORTAL_HOST"
 SERVER_ENV = "RLPORTAL_SERVER"
 ORG_ENV = "RLPORTAL_ORG"
