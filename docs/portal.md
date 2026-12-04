@@ -53,7 +53,7 @@ Names with spaces are fine; quote them in the shell (`--group "Team Demo"`).
 
 | Option | Meaning | Default |
 |--------|---------|---------|
-| `--portal PURL` | Version to fetch: `project/package@version` (`pkg:rl/` prefix optional) | required |
+| `--portal PURL` | Version to fetch: `project/package@version` (`pkg:rl/` prefix optional). Turns on Portal mode | — |
 | `--server` | Instance name in `https://<host>/<instance>`. Leave out for a Portal served at the root of its host | `$RLPORTAL_SERVER` |
 | `--org` | Organization | `$RLPORTAL_ORG` |
 | `--group` | Group | `$RLPORTAL_GROUP` |
@@ -62,7 +62,8 @@ Names with spaces are fine; quote them in the shell (`--group "Team Demo"`).
 The token is read **only** from `RLPORTAL_ACCESS_TOKEN`. There is no flag for it,
 so it stays out of shell history and process listings.
 
-Flags override environment variables. To avoid retyping them, export the
+A flag always overrides its environment variable, even when empty: `--server ""`
+clears an exported `RLPORTAL_SERVER`. To avoid retyping them, export the
 environment variables once:
 
 ```bash
@@ -84,10 +85,12 @@ exits with status 1.
 |--------------|-------|------------|
 | `version without a predecessor` | The version has nothing to diff against | Pick a later version, or re-upload with `diff_with` set |
 | `analysis is not finished yet` | The Portal is still analyzing the version | Run again later |
-| `Portal rejected the token` | Token is missing, wrong, expired, or revoked | Check `RLPORTAL_ACCESS_TOKEN` |
+| `no Portal token` | `RLPORTAL_ACCESS_TOKEN` is not set or empty | Export the token |
+| `contains invalid characters` | The token has spaces or control characters inside it (trailing whitespace is stripped) | Re-copy the token |
+| `Portal rejected the token` | Token is wrong, expired, or revoked | Check `RLPORTAL_ACCESS_TOKEN` |
 | `Portal denied access` | The token's account can't see that org or group | Check the org, group, and your permissions |
 | `not found on Portal` | Wrong host, server, org, group, or package URL | Compare with the Portal URL in your browser |
-| `rate limit hit` | Too many API requests (the report export allows 30 per minute) | Wait the number of seconds shown |
+| `rate limit hit` | Too many API requests (the Portal API reference lists 30 report exports per minute) | Wait as the message says, then retry |
 
 If the diff comes back with no entries, the tool prints a note but still succeeds:
 two identical versions legitimately have an empty diff.
@@ -109,8 +112,10 @@ GET https://<host>[/<server>]/api/public/v1/report/<org>/<group>/rl-diff/pkg:rl/
 Authorization: Bearer <token>
 ```
 
-It percent-encodes each URL segment and requires HTTPS. The token is sent only to
-the Portal host: if the request is redirected to any other host, it is sent
-without the token. The code is in
+It percent-encodes each URL segment and uses HTTPS only: a redirect to a plain
+`http://` URL is refused. The token is sent only to the Portal host: if the
+request is redirected to any other host, it is sent without the token. Error text
+from the server is shortened and stripped of control characters before printing,
+and the token is never printed. The code is in
 [`src/diff_cleanup/portal.py`](../src/diff_cleanup/portal.py) and uses only the
 Python standard library.

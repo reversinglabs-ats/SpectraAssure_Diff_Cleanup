@@ -27,6 +27,7 @@ on a redirect only when it stays on the same https host, so it is never forwarde
 to another server.
 """
 
+import http.client
 import json
 import re
 import urllib.error
@@ -45,8 +46,13 @@ GROUP_ENV = "RLPORTAL_GROUP"
 _TIMEOUT = 120  # seconds; large diffs can take a while to render server-side
 _MAX_ERROR_TEXT = 300
 
-_PURL_RE = re.compile(r"^(?:pkg:rl/)?([^/@]+)/([^/@]+)@([^/]+)$")
-_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d+)?$")
+# All matched with fullmatch: ``$`` alone would also accept a trailing newline.
+_PURL_RE = re.compile(r"(?:pkg:rl/)?([^/@]+)/([^/@]+)@([^/]+)")
+_HOST_RE = re.compile(r"[A-Za-z0-9.-]+(?::\d+)?")
+# Visible ASCII only: anything else (CR, LF, spaces) would make http.client raise
+# an error whose message echoes the whole Authorization header.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 class PortalError(ValueError):
@@ -59,7 +65,7 @@ class _Opener(Protocol):
 
 def parse_purl(purl: str) -> tuple[str, str, str]:
     """Split ``[pkg:rl/]project/package@version`` into its three parts."""
-    m = _PURL_RE.match(purl.strip())
+    m = _PURL_RE.fullmatch(purl.strip())
     if not m:
         raise PortalError(
             f"invalid package URL {purl!r}: expected project/package@version "
@@ -71,7 +77,7 @@ def parse_purl(purl: str) -> tuple[str, str, str]:
 
 def report_url(host: str, server: str, org: str, group: str, purl: str) -> str:
     """Build the ``rl-diff`` export URL, percent-encoding each user-supplied segment."""
-    if not _HOST_RE.match(host):
+    if not _HOST_RE.fullmatch(host):
         raise PortalError(
             f"invalid Portal host {host!r}: give a bare host name like {DEFAULT_HOST}"
         )
@@ -79,6 +85,9 @@ def report_url(host: str, server: str, org: str, group: str, purl: str) -> str:
         if not value:
             raise PortalError(f"Portal {label} is empty")
     project, package, version = parse_purl(purl)
+    for value in (server, org, group, project, package, version):
+        if value in (".", ".."):
+            raise PortalError(f"invalid Portal path segment {value!r}")
 
     def q(s: str) -> str:
         return quote(s, safe="")
@@ -91,31 +100,43 @@ def report_url(host: str, server: str, org: str, group: str, purl: str) -> str:
 
 
 class _SameHostAuthRedirect(urllib.request.HTTPRedirectHandler):
-    """Re-attach the bearer token on redirect only to the same https host."""
+    """Refuse non-https redirects; re-attach the bearer token only to the same host."""
 
     def __init__(self, token: str, netloc: str) -> None:
         self._token = token
         self._netloc = netloc
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
-        new = super().redirect_request(req, fp, code, msg, headers, newurl)
         target = urlsplit(newurl)
-        if new is not None and target.scheme == "https" and target.netloc == self._netloc:
+        if target.scheme != "https":
+            raise urllib.error.HTTPError(
+                newurl, code, "refusing redirect to a non-https URL", headers, fp
+            )
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and target.netloc == self._netloc:
             new.add_unredirected_header("Authorization", f"Bearer {self._token}")
         return new
 
 
 def _error_text(body: bytes) -> str:
-    """Pull the Portal's ``error``/``message`` out of a response body, or a short excerpt."""
+    """Pull the Portal's ``error``/``message`` out of a response body, or a short excerpt.
+
+    Server text is untrusted: control characters are replaced and length is capped
+    so a hostile response can't flood or restyle the terminal.
+    """
     try:
         data = json.loads(body)
     except ValueError:
         data = None
+    text = None
     if isinstance(data, dict):
         for key in ("error", "message", "detail"):
             if isinstance(data.get(key), str):
-                return data[key]
-    text = body.decode("utf-8", errors="replace").strip()
+                text = data[key]
+                break
+    if text is None:
+        text = body.decode("utf-8", errors="replace")
+    text = _CONTROL_RE.sub(" ", text).strip()
     return text[:_MAX_ERROR_TEXT] or "(empty response)"
 
 
@@ -131,12 +152,16 @@ def fetch_rl_diff(
 ) -> dict:
     """Download a version's ``rl-diff`` report from the Portal and return it as a dict.
 
-    Raises :class:`PortalError` with an actionable message on any non-200 response
-    or a body that is not an ``rl-diff`` report. Network failures surface as
-    ``urllib.error.URLError`` (an ``OSError``).
+    Raises :class:`PortalError` with an actionable message on any non-200 response,
+    a malformed response, or a body that is not an ``rl-diff`` report. Connection
+    failures surface as ``urllib.error.URLError`` (an ``OSError``).
     """
+    token = token.strip()
     if not token:
         raise PortalError(f"no Portal token: set the {TOKEN_ENV} environment variable")
+    if not _TOKEN_RE.fullmatch(token):
+        # Never echo the value: it is (almost) a secret.
+        raise PortalError(f"{TOKEN_ENV} contains invalid characters (spaces or control characters)")
     url = report_url(host, server, org, group, purl)
     netloc = urlsplit(url).netloc
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -148,7 +173,18 @@ def fetch_rl_diff(
             status = resp.status
             body = resp.read()
     except urllib.error.HTTPError as err:
-        raise PortalError(_describe_http_error(err.code, err.read(), err.headers, purl)) from None
+        try:
+            err_body = err.read()
+        except (OSError, http.client.HTTPException):
+            err_body = b""
+        raise PortalError(_describe_http_error(err.code, err_body, err.headers, purl)) from None
+    except http.client.HTTPException as err:
+        # Not an OSError (e.g. IncompleteRead on a dropped connection): report it cleanly.
+        raise PortalError(f"{purl}: connection to Portal failed ({type(err).__name__})") from None
+    except ValueError:
+        # http.client raises ValueError for malformed header values, with the value
+        # in the message; it may contain the token, so never pass the message on.
+        raise PortalError(f"{purl}: could not build a valid request to the Portal") from None
 
     if status == 202:
         raise PortalError(
@@ -187,7 +223,12 @@ def _describe_http_error(code: int, body: bytes, headers: Any, purl: str) -> str
             )
         return f"{purl}: not found on Portal ({reason}); check server, org, group and package URL"
     if code == 429:
-        retry = headers.get("Retry-After") if headers is not None else None
-        hint = f"; retry after {retry}s" if retry else ""
+        retry = (headers.get("Retry-After") or "").strip() if headers is not None else ""
+        if retry.isdigit():
+            hint = f"; retry after {retry}s"
+        elif retry:
+            hint = f"; retry after {_CONTROL_RE.sub(' ', retry)[:64]}"
+        else:
+            hint = "; wait a minute and try again"
         return f"Portal rate limit hit ({reason}){hint}"
     return f"{purl}: Portal returned HTTP {code}: {reason}"

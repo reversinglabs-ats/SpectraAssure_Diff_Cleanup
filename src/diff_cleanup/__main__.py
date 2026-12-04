@@ -35,10 +35,19 @@ def _dump(report: dict, path: str | None) -> None:
 
 
 def _fetch_from_portal(args: argparse.Namespace) -> dict:
-    """Resolve Portal settings (flags, then environment) and download the rl-diff report."""
-    server = args.server or os.environ.get(portal.SERVER_ENV, "")
-    org = args.org or os.environ.get(portal.ORG_ENV, "")
-    group = args.group or os.environ.get(portal.GROUP_ENV, "")
+    """Resolve Portal settings (flags, then environment) and download the rl-diff report.
+
+    A flag given on the command line always wins, even when empty, so ``--server ""``
+    clears an exported RLPORTAL_SERVER (needed for root-hosted Portals).
+    """
+
+    def setting(flag_value: str | None, env: str, default: str = "") -> str:
+        return flag_value if flag_value is not None else os.environ.get(env, default)
+
+    server = setting(args.server, portal.SERVER_ENV)
+    org = setting(args.org, portal.ORG_ENV)
+    group = setting(args.group, portal.GROUP_ENV)
+    host = setting(args.portal_host, portal.HOST_ENV) or portal.DEFAULT_HOST
     missing = [
         f"--{flag} (or {env})"
         for flag, env, value in (
@@ -51,7 +60,7 @@ def _fetch_from_portal(args: argparse.Namespace) -> dict:
         raise ValueError("--portal needs " + ", ".join(missing))
     print(f"fetching rl-diff for {args.portal} from Portal ...", file=sys.stderr)
     return portal.fetch_rl_diff(
-        host=args.portal_host or os.environ.get(portal.HOST_ENV, "") or portal.DEFAULT_HOST,
+        host=host,
         server=server,
         org=org,
         group=group,
@@ -137,12 +146,13 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Portal host name (default: ${portal.HOST_ENV}, else {portal.DEFAULT_HOST}).",
     )
     args = parser.parse_args(argv)
-    if args.portal and args.input:
-        parser.error("give either an input path or --portal, not both")
+    if args.portal is not None and args.input:
+        print("diff_cleanup: give either an input path or --portal, not both", file=sys.stderr)
+        return 1
 
     try:
         deny_keys = load_deny_keys(args.config) if args.config else DEFAULT_DENY_KEYS
-        if args.portal:
+        if args.portal is not None:
             report = _fetch_from_portal(args)
         elif args.input and Path(args.input).is_dir():
             return _run_html(args, deny_keys)
@@ -153,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"diff_cleanup: {err}", file=sys.stderr)
         return 1
 
-    if args.portal and kept + suppressed == 0:
+    if args.portal is not None and kept + suppressed == 0:
         print(
             "note: the Portal diff has no entries; the two versions may be identical",
             file=sys.stderr,

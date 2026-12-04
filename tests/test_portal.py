@@ -4,6 +4,7 @@ No network: urllib is replaced with a fake opener. These prove the plumbing, not
 live Portal behavior.
 """
 
+import http.client
 import io
 import json
 import urllib.error
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from diff_cleanup import portal
+from diff_cleanup import clean_report, portal
 from diff_cleanup.__main__ import main
 
 GLASSWORM = Path(__file__).parent / "data" / "report.rl-diff-glassworm-malicious.json"
@@ -106,10 +107,25 @@ def test_parse_purl_rejects_malformed(purl):
         portal.parse_purl(purl)
 
 
-@pytest.mark.parametrize("host", ["https://my.secure.software", "my.secure.software/demo", ""])
+@pytest.mark.parametrize(
+    "host", ["https://my.secure.software", "my.secure.software/demo", "", "h.example\n"]
+)
 def test_report_url_rejects_bad_host(host):
     with pytest.raises(portal.PortalError, match="invalid Portal host"):
         portal.report_url(host, "s", "o", "g", "p/k@1")
+
+
+@pytest.mark.parametrize("field", ["server", "org", "group"])
+def test_report_url_rejects_dot_segments(field):
+    args = {"server": "s", "org": "o", "group": "g"}
+    args[field] = ".."
+    with pytest.raises(portal.PortalError, match="path segment"):
+        portal.report_url("h.example", args["server"], args["org"], args["group"], "p/k@1")
+
+
+def test_report_url_rejects_dot_dot_project():
+    with pytest.raises(portal.PortalError, match="path segment"):
+        portal.report_url("h.example", "s", "o", "g", "../k@1")
 
 
 # --- request and responses -----------------------------------------------------
@@ -157,6 +173,40 @@ def test_429_reports_retry_after():
         fetch(opener)
 
 
+def test_json_error_text_is_sanitized_and_capped():
+    body = err_body("\x1b[31mred\x1b[0m " + "y" * 5000)
+    with pytest.raises(portal.PortalError) as exc:
+        fetch(FakeOpener(500, body))
+    msg = str(exc.value)
+    assert "\x1b" not in msg
+    assert len(msg) < 500
+
+
+def test_403_message():
+    with pytest.raises(portal.PortalError, match="denied access"):
+        fetch(FakeOpener(403, err_body("Forbidden")))
+
+
+def test_429_with_http_date_retry_after():
+    when = "Wed, 21 Oct 2026 07:28:00 GMT"
+    opener = FakeOpener(429, err_body("slow down"), headers={"Retry-After": when})
+    with pytest.raises(portal.PortalError) as exc:
+        fetch(opener)
+    assert f"retry after {when}" in str(exc.value)
+    assert "GMTs" not in str(exc.value)
+
+
+def test_429_without_retry_after():
+    with pytest.raises(portal.PortalError, match="wait a minute"):
+        fetch(FakeOpener(429, err_body("slow down")))
+
+
+def test_report_value_not_a_dict_is_rejected():
+    body = json.dumps({"report": []}).encode()
+    with pytest.raises(portal.PortalError, match="not an rl-diff report"):
+        fetch(FakeOpener(200, body))
+
+
 def test_non_json_error_body_is_truncated():
     with pytest.raises(portal.PortalError) as exc:
         fetch(FakeOpener(500, b"<html>" + b"x" * 5000))
@@ -172,6 +222,58 @@ def test_report_without_diff_is_rejected():
 def test_non_json_success_body_is_rejected():
     with pytest.raises(portal.PortalError, match="not JSON"):
         fetch(FakeOpener(200, b"%PDF-1.7"))
+
+
+@pytest.mark.parametrize("bad", ["rlp_FAKE\rtoken", "rlp_FAKE\ntoken", "rlp FAKE token"])
+def test_token_with_control_chars_or_spaces_is_rejected_without_echo(bad):
+    # Uses the real opener: validation must happen before http.client sees the
+    # value, because its error message would echo the whole Authorization header.
+    with pytest.raises(portal.PortalError, match="invalid characters") as exc:
+        portal.fetch_rl_diff(
+            host="127.0.0.1:9", server="", org="o", group="g", purl="p/k@1", token=bad
+        )
+    assert "FAKE" not in str(exc.value)
+
+
+@pytest.mark.parametrize("suffix", ["\n", "\r", "\r\n", " "])
+def test_trailing_whitespace_on_token_is_stripped(suffix):
+    # e.g. a token read with $(cat token.txt) from a file with Windows line endings
+    opener = FakeOpener(200, GLASSWORM.read_bytes())
+    fetch(opener, token=TOKEN + suffix)
+    assert opener.requests[0].get_header("Authorization") == f"Bearer {TOKEN}"
+
+
+class RaisingOpener:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def open(self, req, timeout):
+        raise self.exc
+
+
+def test_header_value_error_from_http_client_is_not_echoed():
+    leak = ValueError(f"Invalid header value b'Bearer {TOKEN}'")
+    with pytest.raises(portal.PortalError) as exc:
+        fetch(RaisingOpener(leak))
+    assert TOKEN not in str(exc.value)
+
+
+def test_incomplete_read_becomes_portal_error():
+    class Truncated(FakeResponse):
+        def read(self):
+            raise http.client.IncompleteRead(b"partial", 100)
+
+    class Opener:
+        def open(self, req, timeout):
+            return Truncated(200, b"")
+
+    with pytest.raises(portal.PortalError, match="IncompleteRead"):
+        fetch(Opener())
+
+
+def test_url_error_propagates_as_oserror():
+    with pytest.raises(OSError):
+        fetch(RaisingOpener(urllib.error.URLError("connection refused")))
 
 
 @pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
@@ -198,13 +300,31 @@ def test_redirect_to_same_host_keeps_token():
     assert new.get_header("Authorization") == f"Bearer {TOKEN}"
 
 
-@pytest.mark.parametrize(
-    "newurl",
-    ["https://storage.example.com/report.json", "http://my.secure.software/demo/other"],
-)
-def test_redirect_off_host_or_to_http_drops_token(newurl):
-    new = _redirect(newurl)
+def test_redirect_off_host_drops_token():
+    new = _redirect("https://storage.example.com/report.json")
     assert not new.has_header("Authorization")
+
+
+@pytest.mark.parametrize(
+    "newurl", ["http://my.secure.software/demo/other", "ftp://my.secure.software/x"]
+)
+def test_redirect_to_non_https_is_refused(newurl):
+    with pytest.raises(urllib.error.HTTPError, match="non-https"):
+        _redirect(newurl)
+
+
+def test_real_opener_uses_same_host_redirect_handler(monkeypatch):
+    seen: list[object] = []
+
+    def fake_build_opener(*handlers):
+        seen.extend(handlers)
+        return FakeOpener(200, GLASSWORM.read_bytes())
+
+    monkeypatch.setattr(portal.urllib.request, "build_opener", fake_build_opener)
+    portal.fetch_rl_diff(
+        host="my.secure.software", server="demo", org="o", group="g", purl="p/k@1", token=TOKEN
+    )
+    assert any(isinstance(h, portal._SameHostAuthRedirect) for h in seen)
 
 
 # --- CLI ---------------------------------------------------------------------------
@@ -237,7 +357,8 @@ def test_cli_portal_fetches_and_cleans(portal_env, tmp_path, capsys):
     )
     assert rc == 0
     cleaned = json.loads(out.read_text())
-    assert 0 < len(cleaned["report"]["diff"]) <= 17
+    expected, _, _ = clean_report(json.loads(GLASSWORM.read_text()))
+    assert cleaned == expected
     err = capsys.readouterr().err
     assert "kept" in err
     assert TOKEN not in err
@@ -270,8 +391,20 @@ def test_cli_portal_reports_missing_settings(portal_env, monkeypatch, capsys):
 
 
 def test_cli_portal_and_input_are_exclusive(capsys):
-    with pytest.raises(SystemExit):
-        main(["report.json", "--portal", "proj/pkg@1.0"])
+    assert main(["report.json", "--portal", "proj/pkg@1.0"]) == 1
+    assert "diff_cleanup: give either an input path or --portal" in capsys.readouterr().err
+
+
+def test_cli_empty_portal_is_rejected_not_read_from_stdin(portal_env, capsys):
+    assert main(["--portal", "", "--org", "o", "--group", "g"]) == 1
+    assert "invalid package URL" in capsys.readouterr().err
+
+
+def test_cli_empty_server_flag_overrides_env(portal_env, monkeypatch):
+    monkeypatch.setenv(portal.SERVER_ENV, "acme")
+    argv = ["--portal", "p/k@1", "--server", "", "--org", "o", "--group", "g"]
+    assert main(argv) == 0
+    assert portal_env.requests[0].full_url.startswith("https://my.secure.software/api/public/v1/")
 
 
 def test_cli_portal_error_exits_nonzero(monkeypatch, capsys):
