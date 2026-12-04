@@ -14,6 +14,11 @@ It works on both the JSON report and the interactive `rl-html` report — the sa
 filter, applied to the HTML report's embedded diff data, so the "Version Diff"
 view opens already decluttered.
 
+Reports can come from the Spectra Assure CLI (`rl-secure`) or straight from the
+**Spectra Assure Portal**: `diff-cleanup --portal project/package@version`
+downloads a version's diff from the Portal API and cleans it in one step. See the
+[Portal guide](docs/portal.md) for setup and options.
+
 ## Disclaimer of Warranty
 
 This application is provided "as is" and "as available" without any warranties of any kind, either express or implied.
