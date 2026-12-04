@@ -69,7 +69,7 @@ python -m diff_cleanup report.rl-diff-diff-with-<old>.json -o cleaned.json
 
 | Argument | Meaning | Default |
 |----------|---------|---------|
-| `input` (positional) | Path to the `rl-diff` JSON report, **or** an `rl-html` report directory, to clean | read from **stdin** (JSON) |
+| `input` (positional) | Path to the `rl-diff` JSON report, **or** an `rl-html` report directory, to clean (or use `--portal`; see [docs/portal.md](docs/portal.md)) | read from **stdin** (JSON) |
 | `-o`, `--output` | Path to write the cleaned report (file for JSON; **required** output directory for `rl-html`) | write to **stdout** (JSON) |
 | `-c`, `--config` | Alternate allow/deny TOML for this run (see below) | bundled config |
 | `--explain` | Print one line per suppressed entry to stderr showing why it was dropped | off |
@@ -173,6 +173,24 @@ report changes. `--config` and `--explain` work the same as for JSON.
 The output directory must not already exist (the tool will not overwrite one), and
 `-o` is required here — an HTML report is a directory, not something to stream to
 stdout.
+
+### Fetching the diff from the Spectra Assure Portal
+
+The tool can also download a version's `rl-diff` report straight from the
+Spectra Assure Portal and clean it in one step. Put a Portal Personal Access
+Token in the environment and name the version with `--portal`:
+
+```bash
+export RLPORTAL_ACCESS_TOKEN=...   # your Portal personal access token
+
+diff-cleanup --portal my-project/my-package@1.2.0 \
+  --server <instance> --org <organization> --group <group> \
+  -o cleaned.json
+```
+
+`--config`, `--explain`, and `-o` work the same as for a local file. See
+[docs/portal.md](docs/portal.md) for setup, all options and environment
+variables, error messages, and limitations.
 
 ## Development
 

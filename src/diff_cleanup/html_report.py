@@ -127,7 +127,7 @@ def decode_blob(blob: bytes) -> tuple[bytes, list]:
         )
     doc = msgpack.unpackb(blob[_HEADER_LEN:])
     if not isinstance(doc, list):
-        raise ValueError("diffData payload is not a list")
+        raise ValueError("diffData payload is not a list")  # noqa: TRY004 - CLI catches ValueError
     return blob[:_HEADER_LEN], doc
 
 
