@@ -173,6 +173,9 @@ def fetch_rl_diff(
             status = resp.status
             body = resp.read()
     except urllib.error.HTTPError as err:
+        if 300 <= err.code < 400:
+            # Only reached when our redirect handler refused the redirect.
+            raise PortalError(f"{purl}: Portal sent HTTP {err.code}: {err.msg}") from None
         try:
             err_body = err.read()
         except (OSError, http.client.HTTPException):

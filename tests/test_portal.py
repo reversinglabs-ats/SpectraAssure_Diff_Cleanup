@@ -313,6 +313,14 @@ def test_redirect_to_non_https_is_refused(newurl):
         _redirect(newurl)
 
 
+def test_refused_redirect_reason_reaches_user():
+    refused = urllib.error.HTTPError(
+        "http://x/", 302, "refusing redirect to a non-https URL", Message(), None
+    )
+    with pytest.raises(portal.PortalError, match="refusing redirect to a non-https URL"):
+        fetch(RaisingOpener(refused))
+
+
 def test_real_opener_uses_same_host_redirect_handler(monkeypatch):
     seen: list[object] = []
 
